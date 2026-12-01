@@ -12,10 +12,16 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from api.jobs import cleanup_old_jobs, create_upload_job, get_upload_job, update_upload_job
 from core.conversation_buffer import clear_user_buffer
+from core.memory_erasure import (
+    AmbiguousMemoryUUID,
+    clear_owned_episodes,
+    delete_owned_episode,
+    normalize_memory_uuid,
+)
 from core.graphiti_client import get_graphiti_client
 from core.instance import get_instance_user_id, require_instance_user_id
 from core.memory_ops import clear_recent_memories
@@ -164,8 +170,13 @@ class RememberRequest(BaseModel):
 
 
 class DeleteRequest(BaseModel):
-    uuid: str = Field(..., min_length=1)
-    hard: bool = False
+    uuid: str = Field(..., min_length=36, max_length=36)
+    hard: StrictBool = False
+
+    @field_validator("uuid")
+    @classmethod
+    def validate_canonical_uuid(cls, value: str) -> str:
+        return normalize_memory_uuid(value)
 
 
 @app.get("/")
@@ -341,31 +352,21 @@ async def delete_node(req: DeleteRequest):
     if req.hard and os.getenv("FRACTAL_ALLOW_HARD_DELETE") != "1":
         raise HTTPException(status_code=403, detail="hard delete is disabled")
 
+    owner = _owner()
     graphiti = await get_graphiti_dep()
-    if req.hard:
-        result = await graphiti.driver.execute_query(
-            "MATCH (n {uuid:$uuid}) DETACH DELETE n RETURN 1 AS done",
+    try:
+        deleted = await delete_owned_episode(
+            graphiti,
             uuid=req.uuid,
+            owner=owner,
+            hard=req.hard,
         )
-        return {
-            "status": "ok" if result.records else "not_found",
-            "deleted": bool(result.records),
-            "mode": "hard",
-        }
-
-    result = await graphiti.driver.execute_query(
-        """
-        MATCH (n {uuid:$uuid})
-        SET n.deleted=true, n.deleted_at=$ts
-        RETURN 1 AS done
-        """,
-        uuid=req.uuid,
-        ts=datetime.now(timezone.utc).isoformat(),
-    )
+    except AmbiguousMemoryUUID as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
-        "status": "ok" if result.records else "not_found",
-        "deleted": bool(result.records),
-        "mode": "soft",
+        "status": "ok" if deleted else "not_found",
+        "deleted": deleted,
+        "mode": "hard" if req.hard else "soft",
     }
 
 
@@ -390,10 +391,12 @@ async def clear_memory(x_fractal_confirm: str | None = Header(default=None)):
         raise HTTPException(status_code=400, detail="missing destructive confirmation header")
 
     graphiti = await get_graphiti_dep()
-    count_result = await graphiti.driver.execute_query("MATCH (n) RETURN count(n) AS total")
-    deleted = int(count_result.records[0]["total"]) if count_result.records else 0
-    await graphiti.driver.execute_query("MATCH (n) DETACH DELETE n")
-    return {"status": "ok", "deleted_nodes": deleted}
+    deleted = await clear_owned_episodes(graphiti, owner=_owner())
+    return {
+        "status": "ok",
+        "deleted_nodes": deleted,
+        "scope": "owner-authored-episodes",
+    }
 
 
 @app.get(

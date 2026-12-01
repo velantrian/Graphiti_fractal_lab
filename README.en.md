@@ -439,6 +439,8 @@ FRACTAL_ALLOW_HARD_DELETE=0
 FRACTAL_ALLOW_CLEAR_ALL=0
 ```
 
+`/delete` and MCP `memory.delete` can remove only a unique owner-authored Episodic node in a configured memory group. If explicitly enabled, `/clear_memory` uses the same scope; it is not a whole-graph wipe. See [ERASURE_SCOPE_SAFETY.md](docs/ERASURE_SCOPE_SAFETY.md) for boundaries and limitations.
+
 ---
 
 ## 🛠️ Main CLI commands

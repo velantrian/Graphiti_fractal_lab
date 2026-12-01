@@ -439,6 +439,8 @@ FRACTAL_ALLOW_HARD_DELETE=0
 FRACTAL_ALLOW_CLEAR_ALL=0
 ```
 
+`/delete` и MCP `memory.delete` удаляют только уникальные owner-authored Episodic-узлы в настроенных memory-группах. `/clear_memory`, если явно включён, действует в той же области и не стирает весь граф. Подробности и ограничения: [ERASURE_SCOPE_SAFETY.md](docs/ERASURE_SCOPE_SAFETY.md).
+
 ---
 
 ## 🛠️ Основные CLI команды

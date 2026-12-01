@@ -10,6 +10,11 @@ from typing import Any
 
 from core import get_graphiti_client
 from core.instance import get_instance_user_id
+from core.memory_erasure import (
+    AmbiguousMemoryUUID,
+    delete_owned_episode,
+    normalize_memory_uuid,
+)
 from core.memory_ops import MemoryOps
 from experience.retrieval import get_antipatterns, get_success_patterns
 from knowledge.ingest import ingest_text_document, resolve_group_id
@@ -98,11 +103,15 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="memory.delete",
-        description="Soft-delete узла по uuid. Hard delete требует FRACTAL_ALLOW_HARD_DELETE=1.",
+        description=(
+            "Удаляет только уникальный Episodic-узел, созданный владельцем FRACTAL_USER_ID "
+            "в одной из настроенных memory-групп. Hard delete требует "
+            "FRACTAL_ALLOW_HARD_DELETE=1."
+        ),
         input_schema={
             "type": "object",
             "properties": {
-                "uuid": {"type": "string"},
+                "uuid": {"type": "string", "format": "uuid"},
                 "hard": {"type": "boolean", "default": False},
             },
             "required": ["uuid"],
@@ -262,29 +271,24 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
         )
 
     if name == "memory.delete":
-        uuid = str(args.get("uuid") or "").strip()
-        if not uuid:
-            raise ValueError("uuid is required")
-        hard = bool(args.get("hard", False))
+        uuid = normalize_memory_uuid(args.get("uuid"))
+        hard_arg = args.get("hard", False)
+        if not isinstance(hard_arg, bool):
+            raise ValueError("hard must be a boolean")
+        hard = hard_arg
         if hard and os.getenv("FRACTAL_ALLOW_HARD_DELETE") != "1":
             raise PermissionError("hard delete is disabled; set FRACTAL_ALLOW_HARD_DELETE=1 explicitly")
         graphiti = await _get_graphiti()
-        if hard:
-            result = await graphiti.driver.execute_query(
-                "MATCH (n {uuid:$uuid}) DETACH DELETE n RETURN 1 AS done",
+        try:
+            deleted = await delete_owned_episode(
+                graphiti,
                 uuid=uuid,
+                owner=owner,
+                hard=hard,
             )
-            return {"deleted": bool(result.records), "mode": "hard"}
-        result = await graphiti.driver.execute_query(
-            """
-            MATCH (n {uuid:$uuid})
-            SET n.deleted=true, n.deleted_at=$ts
-            RETURN 1 AS done
-            """,
-            uuid=uuid,
-            ts=datetime.now(timezone.utc).isoformat(),
-        )
-        return {"deleted": bool(result.records), "mode": "soft"}
+        except AmbiguousMemoryUUID as exc:
+            raise ValueError(str(exc)) from exc
+        return {"deleted": deleted, "mode": "hard" if hard else "soft"}
 
     raise ValueError(f"Unknown tool: {name}")
 
