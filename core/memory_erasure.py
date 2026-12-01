@@ -1,67 +1,110 @@
 """Owner- and namespace-scoped deletion for Graphiti episodic memory.
 
 The configured single owner and API bearer token are not, by themselves, object-level
-authorization. Deletion therefore requires a unique canonical UUID, an Episodic node,
-a matching ``(:User {user_id})-[:AUTHORED]->(episode)`` edge, and a configured
-memory group. Other graph object kinds fail closed.
+authorization. A mutation requires one graph-wide UUID match, an Episodic node, one
+matching owner attribution, a supported origin classification, and a configured
+memory group. AUTHORED is an application-level ownership link, not proof of human
+authorship, truth, or trusted provenance. Other graph object kinds fail closed.
 """
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from uuid import UUID
 
-from core.config import get_config
+from core.config import (
+    configured_memory_group_ids,
+    get_config,
+)
+
+
+CLEAR_ALL_CONFIRMATION = "CLEAR_ALL_MEMORY"
 
 
 class AmbiguousMemoryUUID(RuntimeError):
     """The UUID is present on more than one graph node; no mutation was performed."""
 
 
-_UUID_MATCH_COUNT = """
-MATCH (n {uuid:$uuid})
+# The safety predicates intentionally distinguish owner attribution from origin.
+# Multiple distinct authors, malformed AUTHORED sources, and unknown/untrusted/system
+# origin classes are outside this deletion scope.
+_OWNER_SCOPE = """
+  AND EXISTS {
+      MATCH (:User {user_id:$owner})-[:AUTHORED]->(n)
+  }
+  AND NOT EXISTS {
+      MATCH (author)-[:AUTHORED]->(n)
+      WHERE NOT (author:User) OR coalesce(author.user_id, '') <> $owner
+  }
+  AND n.origin_class IN ['owner', 'agent_derived']
+"""
+
+_SOFT_DELETE_OWNED_EPISODE = f"""
+MATCH (n {{uuid:$uuid}})
 WITH n LIMIT 2
-RETURN count(n) AS matches
+WITH collect(n) AS matches
+WITH matches,
+     CASE WHEN size(matches) = 1 THEN matches[0] ELSE null END AS n
+WITH size(matches) AS matches,
+     n,
+     size(matches) = 1
+       AND n IS NOT NULL
+       AND n:Episodic
+       AND n.group_id IN $group_ids
+       AND coalesce(n.deleted, false) = false
+{_OWNER_SCOPE} AS eligible
+FOREACH (_ IN CASE WHEN eligible THEN [1] ELSE [] END |
+    SET n.deleted = true, n.deleted_at = $ts
+)
+RETURN matches AS matches,
+       CASE WHEN eligible THEN 1 ELSE 0 END AS done
 """
 
-_SOFT_DELETE_OWNED_EPISODE = """
-MATCH (n:Episodic {uuid:$uuid})
-WHERE n.group_id IN $group_ids
-  AND coalesce(n.deleted, false) = false
-  AND EXISTS {
-      MATCH (:User {user_id:$owner})-[:AUTHORED]->(n)
-  }
-  AND NOT EXISTS {
-      MATCH (other {uuid:$uuid})
-      WHERE other <> n
-  }
-SET n.deleted=true, n.deleted_at=$ts
-RETURN 1 AS done
+_HARD_DELETE_OWNED_EPISODE = f"""
+MATCH (n {{uuid:$uuid}})
+WITH n LIMIT 2
+WITH collect(n) AS matches
+WITH matches,
+     CASE WHEN size(matches) = 1 THEN matches[0] ELSE null END AS n
+WITH size(matches) AS matches,
+     n,
+     size(matches) = 1
+       AND n IS NOT NULL
+       AND n:Episodic
+       AND n.group_id IN $group_ids
+{_OWNER_SCOPE} AS eligible
+FOREACH (_ IN CASE WHEN eligible THEN [1] ELSE [] END |
+    DETACH DELETE n
+)
+RETURN matches AS matches,
+       CASE WHEN eligible THEN 1 ELSE 0 END AS done
 """
 
-_HARD_DELETE_OWNED_EPISODE = """
-MATCH (n:Episodic {uuid:$uuid})
-WHERE n.group_id IN $group_ids
-  AND EXISTS {
-      MATCH (:User {user_id:$owner})-[:AUTHORED]->(n)
-  }
-  AND NOT EXISTS {
-      MATCH (other {uuid:$uuid})
-      WHERE other <> n
-  }
-DETACH DELETE n
-RETURN 1 AS done
-"""
-
-_CLEAR_OWNED_EPISODES = """
+_CLEAR_OWNED_EPISODES = f"""
 MATCH (n:Episodic)
 WHERE n.group_id IN $group_ids
-  AND EXISTS {
-      MATCH (:User {user_id:$owner})-[:AUTHORED]->(n)
-  }
-WITH DISTINCT n
-DETACH DELETE n
-RETURN count(n) AS deleted_nodes
+{ _OWNER_SCOPE }
+WITH collect(DISTINCT n) AS candidates
+CALL {{
+    WITH candidates
+    UNWIND candidates AS candidate
+    OPTIONAL MATCH (other {{uuid:candidate.uuid}})
+    WHERE candidate.uuid IS NULL OR other IS NULL OR other <> candidate
+    WITH candidate, count(other) AS duplicate_count
+    RETURN sum(
+        CASE
+            WHEN candidate.uuid IS NULL OR duplicate_count > 0 THEN 1
+            ELSE 0
+        END
+    ) AS ambiguous_nodes
+}}
+WITH candidates, coalesce(ambiguous_nodes, 0) AS ambiguous_nodes
+FOREACH (episode IN CASE WHEN ambiguous_nodes = 0 THEN candidates ELSE [] END |
+    DETACH DELETE episode
+)
+RETURN ambiguous_nodes,
+       CASE WHEN ambiguous_nodes = 0 THEN size(candidates) ELSE 0 END AS deleted_nodes
 """
 
 
@@ -80,15 +123,14 @@ def normalize_memory_uuid(value: object) -> str:
 
 
 def permitted_memory_group_ids() -> list[str]:
-    """Return the configured application memory namespaces, not arbitrary groups."""
+    """Return the validated configured memory namespaces, excluding reserved imports."""
     memory = get_config().memory
-    configured = (
-        memory.personal_group_id,
-        memory.project_group_id,
-        memory.knowledge_group_id,
-        memory.experience_group_id,
-    )
-    return sorted({value.strip() for value in configured if isinstance(value, str) and value.strip()})
+    return sorted(configured_memory_group_ids(memory).values())
+
+
+def _validate_owner(owner: str) -> None:
+    if not isinstance(owner, str) or not owner or owner != owner.strip():
+        raise ValueError("owner is required")
 
 
 async def delete_owned_episode(
@@ -98,56 +140,49 @@ async def delete_owned_episode(
     owner: str,
     hard: bool = False,
 ) -> bool:
-    """Soft- or hard-delete one uniquely identified episode owned in an allowed group.
+    """Delete one unique, owner-linked episode in a configured memory group.
 
-    The initial capped count distinguishes a duplicate UUID from a missing/foreign
-    target. The mutation query repeats the uniqueness, owner and group predicates so
-    a concurrent graph change cannot turn the preflight into authorization.
+    UUID counting, scope checks, ownership checks, and mutation occur in one Cypher
+    statement. This removes the application-level preflight/mutation gap but does not
+    create a global UUID constraint or serializable protection against concurrent
+    graph-wide writes; see docs/ERASURE_SCOPE_SAFETY.md.
     """
     normalized_uuid = normalize_memory_uuid(uuid)
-    if not isinstance(owner, str) or not owner or owner != owner.strip():
-        raise ValueError("owner is required")
+    _validate_owner(owner)
     group_ids = permitted_memory_group_ids()
-    if not group_ids:
-        return False
-
-    count_result = await graphiti.driver.execute_query(
-        _UUID_MATCH_COUNT,
-        uuid=normalized_uuid,
-    )
-    if len(count_result.records) != 1:
-        raise RuntimeError("UUID uniqueness check returned an invalid result")
-    matches = count_result.records[0].get("matches")
-    if type(matches) is not int or matches < 0:
-        raise RuntimeError("UUID uniqueness check returned an invalid count")
-    if matches > 1:
-        raise AmbiguousMemoryUUID("UUID is ambiguous; no deletion was performed")
-    if matches == 0:
-        return False
-
     query = _HARD_DELETE_OWNED_EPISODE if hard else _SOFT_DELETE_OWNED_EPISODE
-    params = {
+    params: dict[str, object] = {
         "uuid": normalized_uuid,
         "owner": owner,
         "group_ids": group_ids,
     }
     if not hard:
         params["ts"] = datetime.now(timezone.utc).isoformat()
+
     result = await graphiti.driver.execute_query(query, **params)
-    return bool(result.records)
+    if len(result.records) != 1:
+        raise RuntimeError("scoped delete returned an invalid result")
+    record = result.records[0]
+    matches = record.get("matches")
+    done = record.get("done")
+    if type(matches) is not int or matches < 0 or type(done) is not int or done not in {0, 1}:
+        raise RuntimeError("scoped delete returned an invalid result")
+    if matches > 1:
+        raise AmbiguousMemoryUUID("UUID is ambiguous; no deletion was performed")
+    return done == 1
 
 
 async def clear_owned_episodes(graphiti, *, owner: str) -> int:
-    """Hard-clear only owner-authored episodes in configured memory groups.
+    """Hard-clear only unambiguous owner-linked episodes in configured groups.
 
-    Non-episodic graph objects and episodes without verifiable authorship are left
-    untouched. Callers must retain their explicit feature-flag and confirmation gates.
+    The bulk statement checks every candidate UUID before mutating any candidate. A
+    detected ambiguity aborts the entire operation without partial deletion. Non-episode
+    objects, imported/untrusted/system-origin episodes, mixed-owner episodes, and
+    episodes without a supported origin classification are outside this bounded scope.
+    Callers must retain the shared feature-flag and explicit-confirmation gates.
     """
-    if not isinstance(owner, str) or not owner or owner != owner.strip():
-        raise ValueError("owner is required")
+    _validate_owner(owner)
     group_ids = permitted_memory_group_ids()
-    if not group_ids:
-        return 0
     result = await graphiti.driver.execute_query(
         _CLEAR_OWNED_EPISODES,
         owner=owner,
@@ -155,7 +190,27 @@ async def clear_owned_episodes(graphiti, *, owner: str) -> int:
     )
     if len(result.records) != 1:
         raise RuntimeError("scoped clear-all returned an invalid result")
-    deleted = result.records[0].get("deleted_nodes")
-    if type(deleted) is not int or deleted < 0:
-        raise RuntimeError("scoped clear-all returned an invalid count")
+    record = result.records[0]
+    ambiguous = record.get("ambiguous_nodes")
+    deleted = record.get("deleted_nodes")
+    if type(ambiguous) is not int or ambiguous < 0 or type(deleted) is not int or deleted < 0:
+        raise RuntimeError("scoped clear-all returned an invalid result")
+    if ambiguous:
+        raise AmbiguousMemoryUUID(
+            "UUID ambiguity detected in scoped clear-all; no episodes were deleted"
+        )
     return deleted
+
+
+def require_hard_delete_enabled() -> None:
+    """Shared HTTP/MCP hard-delete feature gate."""
+    if os.getenv("FRACTAL_ALLOW_HARD_DELETE") != "1":
+        raise PermissionError("hard delete is disabled")
+
+
+def require_clear_all_enabled(confirmation: object) -> None:
+    """Shared HTTP/MCP clear-all feature flag and exact confirmation gate."""
+    if os.getenv("FRACTAL_ALLOW_CLEAR_ALL") != "1":
+        raise PermissionError("clear-all is disabled")
+    if not isinstance(confirmation, str) or confirmation != CLEAR_ALL_CONFIRMATION:
+        raise ValueError("missing destructive confirmation")

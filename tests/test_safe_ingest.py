@@ -3,8 +3,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from core.config import IMPORT_GROUP_ID
 from core.safe_graphiti import filter_graphiti_results
-from knowledge.ingest import ingest_text_document
+from knowledge.ingest import ingest_text_document, set_group_id
 
 
 def test_filter_graphiti_results_with_malformed_data():
@@ -88,3 +89,66 @@ async def test_ingest_validation_failure_is_fail_closed():
     release_claim.assert_awaited_once()
     mark_created.assert_not_awaited()
     finalize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("origin_class", [None, "owner", "agent_derived"])
+@pytest.mark.asyncio
+async def test_owner_derived_ingest_is_rejected_in_reserved_import_group(origin_class):
+    with pytest.raises(ValueError, match="reserved namespace 'imports'"):
+        await ingest_text_document(
+            object(),
+            "synthetic imported note",
+            user_id="synthetic-owner",
+            group_id=IMPORT_GROUP_ID,
+            origin_class=origin_class,
+        )
+
+
+@pytest.mark.asyncio
+async def test_untrusted_ingest_remains_allowed_in_reserved_import_group(monkeypatch):
+    monkeypatch.setattr("knowledge.ingest.split_into_semantic_chunks", lambda *a, **k: [])
+    with pytest.raises(ValueError, match="no ingestible chunks"):
+        await ingest_text_document(
+            object(),
+            "synthetic imported note",
+            user_id="synthetic-owner",
+            group_id=IMPORT_GROUP_ID,
+            origin_class="untrusted",
+        )
+
+
+@pytest.mark.asyncio
+async def test_group_reassignment_rejects_reserved_and_unconfigured_groups_before_db(monkeypatch):
+    from types import SimpleNamespace
+
+    groups = SimpleNamespace(
+        personal_group_id="owner:p",
+        project_group_id="owner:project",
+        knowledge_group_id="owner:knowledge",
+        experience_group_id="owner:experience",
+    )
+    monkeypatch.setattr(
+        "knowledge.ingest.get_config", lambda: SimpleNamespace(memory=groups)
+    )
+
+    class NoDatabase:
+        async def execute_query(self, *args, **kwargs):
+            raise AssertionError("invalid group must fail before database access")
+
+    graphiti = SimpleNamespace(driver=NoDatabase())
+    with pytest.raises(ValueError, match="reserved namespace"):
+        await set_group_id(
+            graphiti,
+            None,
+            IMPORT_GROUP_ID,
+            episode_uuid="00000000-0000-0000-0000-000000000001",
+            owner="synthetic-owner",
+        )
+    with pytest.raises(ValueError, match="configured memory namespace"):
+        await set_group_id(
+            graphiti,
+            None,
+            "owner:unconfigured",
+            episode_uuid="00000000-0000-0000-0000-000000000001",
+            owner="synthetic-owner",
+        )

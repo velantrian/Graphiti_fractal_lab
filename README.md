@@ -430,6 +430,10 @@ OPENAI_API_KEY=<key>
 FRACTAL_API_TOKEN=<long-random-token>
 FRACTAL_USER_ID=<local-owner>
 FRACTAL_MEMORY_RECALL=auto
+PERSONAL_GROUP_ID=personal
+PROJECT_GROUP_ID=project
+KNOWLEDGE_GROUP_ID=knowledge
+EXPERIENCE_GROUP_ID=experience
 ```
 
 Destructive operations выключены по умолчанию:
@@ -439,7 +443,9 @@ FRACTAL_ALLOW_HARD_DELETE=0
 FRACTAL_ALLOW_CLEAR_ALL=0
 ```
 
-`/delete` и MCP `memory.delete` удаляют только уникальные owner-authored Episodic-узлы в настроенных memory-группах. `/clear_memory`, если явно включён, действует в той же области и не стирает весь граф. Подробности и ограничения: [ERASURE_SCOPE_SAFETY.md](docs/ERASURE_SCOPE_SAFETY.md).
+`/delete` и MCP `memory.delete` удаляют только однозначный `:Episodic` с единственной связью владельца, поддерживаемым `origin_class` (`owner` или `agent_derived`) и group ID из этих настроек. `AUTHORED` — связь принадлежности приложения, а не доказательство человеческого авторства, истины или доверенного происхождения. Group ID должны быть непустыми, различными, печатными, без пробелов и не длиннее 128 символов; `imports` зарезервирован только для изолированного non-owner imported data и отвергает `owner`/`agent_derived` ingestion. Ошибочная конфигурация блокирует операцию с диагностикой.
+
+`/clear_memory` и MCP `memory.clear_all` требуют `FRACTAL_ALLOW_CLEAR_ALL=1` и точного подтверждения `CLEAR_ALL_MEMORY`; неоднозначный UUID отменяет весь bulk clear без частичного удаления. Это ограниченное удаление эпизодов, а не очистка всего графа или производной памяти. Приложение выполняет проверки и мутацию одной Cypher-операцией, но глобального UUID constraint нет, а Neo4j по умолчанию использует `READ COMMITTED`; параллельная запись всё ещё может создать TOCTOU/phantom race. Поэтому полная конкурентная гарантия пока **BLOCKED** до отдельного технического контракта. Подробности: [ERASURE_SCOPE_SAFETY.md](docs/ERASURE_SCOPE_SAFETY.md).
 
 ---
 

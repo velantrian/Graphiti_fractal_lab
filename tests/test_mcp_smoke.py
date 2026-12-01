@@ -9,6 +9,7 @@ EXPECTED_TOOLS = {
     "memory.remember",
     "memory.upload",
     "memory.delete",
+    "memory.clear_all",
 }
 
 

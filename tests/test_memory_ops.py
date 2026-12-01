@@ -113,6 +113,29 @@ class TestMemoryOps:
         )
 
     @pytest.mark.asyncio
+    async def test_ingest_pipeline_preserves_valid_custom_namespace(self, memory_ops, monkeypatch):
+        captured = {}
+
+        async def fake_ingest(graphiti, text, **kwargs):
+            captured.update(graphiti=graphiti, text=text, **kwargs)
+            return {"status": "ok", "added": 1}
+
+        monkeypatch.setattr("core.memory_ops.ingest_text_document", fake_ingest)
+        result = await memory_ops.ingest_pipeline("custom namespace note", group_id="tenant:notes")
+
+        assert result["status"] == "ok"
+        assert captured["group_id"] == "tenant:notes"
+
+    @pytest.mark.asyncio
+    async def test_ingest_pipeline_rejects_empty_explicit_namespace(self, memory_ops, monkeypatch):
+        ingest = AsyncMock()
+        monkeypatch.setattr("core.memory_ops.ingest_text_document", ingest)
+
+        with pytest.raises(ValueError, match="non-empty"):
+            await memory_ops.ingest_pipeline("note", group_id="")
+        ingest.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_search_memory_combines_results(self, memory_ops, mock_graphiti):
         mock_graphiti.search_.return_value = DummySearchResults(
             episodes=[DummyEpisode(uuid="ep1", content="episode content with enough length")],

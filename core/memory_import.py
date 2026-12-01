@@ -11,11 +11,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+from core.config import IMPORT_GROUP_ID
 from knowledge.ingest import ingest_text_document
 
 MAX_IMPORT_BYTES = 10 * 1024 * 1024
 MAX_IMPORT_ENTRIES = 5000
-IMPORT_GROUP_ID = "imports"
 
 
 def _read_bounded(path: Path) -> str:

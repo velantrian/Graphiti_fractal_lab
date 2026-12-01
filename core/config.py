@@ -19,6 +19,8 @@ from core.model_policy import (
     DEFAULT_OPENAI_REASONING_EFFORT,
 )
 
+IMPORT_GROUP_ID = "imports"
+
 
 def _env_flag(name: str, default: str = "0") -> bool:
     """Parse boolean from environment variable."""
@@ -93,6 +95,73 @@ class MemorySettings(BaseSettings):
     model_config = {"env_file": ".env", "extra": "ignore"}
 
 
+_MEMORY_GROUP_FIELDS = (
+    ("personal", "PERSONAL_GROUP_ID"),
+    ("project", "PROJECT_GROUP_ID"),
+    ("knowledge", "KNOWLEDGE_GROUP_ID"),
+    ("experience", "EXPERIENCE_GROUP_ID"),
+)
+
+
+class MemoryNamespaceConfigurationError(ValueError):
+    """Configured memory namespaces are invalid or collide with reserved data."""
+
+
+def validate_group_id(
+    value: object,
+    *,
+    label: str = "group_id",
+    allow_reserved: bool = True,
+) -> str:
+    """Validate a canonical opaque group ID without trimming or rewriting it.
+
+    IDs are case-sensitive, printable, non-whitespace strings of at most 128
+    characters. Custom IDs remain supported; ``imports`` is reserved from the
+    configured owner-memory namespace set but remains available to the importer.
+    """
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be a non-empty string")
+    if value != value.strip() or any(char.isspace() for char in value):
+        raise ValueError(f"{label} must not contain whitespace")
+    if len(value) > 128:
+        raise ValueError(f"{label} must be at most 128 characters")
+    if not value.isprintable():
+        raise ValueError(f"{label} must contain printable characters only")
+    if not allow_reserved and value.casefold() == IMPORT_GROUP_ID.casefold():
+        raise ValueError(f"{label} conflicts with reserved namespace '{IMPORT_GROUP_ID}'")
+    return value
+
+
+def memory_namespace_errors(memory: MemorySettings) -> list[str]:
+    """Return actionable validation diagnostics for the four configured groups."""
+    errors: list[str] = []
+    seen: dict[str, str] = {}
+    for field, env_name in _MEMORY_GROUP_FIELDS:
+        try:
+            value = validate_group_id(
+                getattr(memory, f"{field}_group_id", None),
+                label=env_name,
+                allow_reserved=False,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        previous = seen.get(value)
+        if previous is not None:
+            errors.append(f"{env_name} duplicates {previous}; configured memory groups must be distinct")
+        else:
+            seen[value] = env_name
+    return errors
+
+
+def configured_memory_group_ids(memory: MemorySettings) -> dict[str, str]:
+    """Return the canonical configured memory groups or fail closed with diagnostics."""
+    errors = memory_namespace_errors(memory)
+    if errors:
+        raise MemoryNamespaceConfigurationError("invalid memory namespace configuration: " + "; ".join(errors))
+    return {field: getattr(memory, f"{field}_group_id") for field, _ in _MEMORY_GROUP_FIELDS}
+
+
 class AppSettings(BaseSettings):
     """Application-level settings."""
 
@@ -138,6 +207,7 @@ class Config:
         if not self.llm.openai_api_key:
             errors.append("OPENAI_API_KEY is required")
 
+        errors.extend(memory_namespace_errors(self.memory))
         return errors
 
 

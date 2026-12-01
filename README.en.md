@@ -430,6 +430,10 @@ OPENAI_API_KEY=<key>
 FRACTAL_API_TOKEN=<long-random-token>
 FRACTAL_USER_ID=<local-owner>
 FRACTAL_MEMORY_RECALL=auto
+PERSONAL_GROUP_ID=personal
+PROJECT_GROUP_ID=project
+KNOWLEDGE_GROUP_ID=knowledge
+EXPERIENCE_GROUP_ID=experience
 ```
 
 Destructive operations are disabled by default:
@@ -439,7 +443,9 @@ FRACTAL_ALLOW_HARD_DELETE=0
 FRACTAL_ALLOW_CLEAR_ALL=0
 ```
 
-`/delete` and MCP `memory.delete` can remove only a unique owner-authored Episodic node in a configured memory group. If explicitly enabled, `/clear_memory` uses the same scope; it is not a whole-graph wipe. See [ERASURE_SCOPE_SAFETY.md](docs/ERASURE_SCOPE_SAFETY.md) for boundaries and limitations.
+`/delete` and MCP `memory.delete` remove only an unambiguous `:Episodic` node with one owner link, a supported `origin_class` (`owner` or `agent_derived`), and a group ID from these settings. `AUTHORED` is an application ownership link, not proof of human authorship, truth, or trusted provenance. Group IDs must be non-empty, distinct, printable, contain no whitespace, and be at most 128 characters; `imports` is reserved for isolated non-owner imports and rejects `owner`/`agent_derived` ingestion. Invalid configuration blocks destructive operations with diagnostics.
+
+`/clear_memory` and MCP `memory.clear_all` require `FRACTAL_ALLOW_CLEAR_ALL=1` and the exact `CLEAR_ALL_MEMORY` confirmation; an ambiguous UUID aborts the entire bulk clear without partial deletion. This is bounded episode deletion, not a whole-graph or derivative-memory erasure. The app performs checks and mutation in one Cypher statement, but there is no global UUID constraint and Neo4j defaults to `READ COMMITTED`; concurrent writes can still create a TOCTOU/phantom race. Full concurrency safety is therefore **BLOCKED** pending a separate technical contract. See [ERASURE_SCOPE_SAFETY.md](docs/ERASURE_SCOPE_SAFETY.md) for boundaries and limitations.
 
 ---
 
