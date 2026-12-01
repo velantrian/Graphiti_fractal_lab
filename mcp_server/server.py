@@ -9,7 +9,18 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core import get_graphiti_client
+from core.config import MemoryNamespaceConfigurationError
 from core.instance import get_instance_user_id
+from core.memory_erasure import (
+    AmbiguousMemoryUUID,
+    CLEAR_ALL_CONFIRMATION,
+    clear_owned_episodes,
+    delete_owned_episode,
+    normalize_memory_uuid,
+    permitted_memory_group_ids,
+    require_clear_all_enabled,
+    require_hard_delete_enabled,
+)
 from core.memory_ops import MemoryOps
 from experience.retrieval import get_antipatterns, get_success_patterns
 from knowledge.ingest import ingest_text_document, resolve_group_id
@@ -98,14 +109,39 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         name="memory.delete",
-        description="Soft-delete узла по uuid. Hard delete требует FRACTAL_ALLOW_HARD_DELETE=1.",
+        description=(
+            "Удаляет только один UUID-уникальный Episodic-узел, связанный с настроенным "
+            "владельцем, классифицированный как owner или agent_derived и находящийся "
+            "в валидной настроенной memory-группе. AUTHORED — связь принадлежности, "
+            "а не доказательство человеческого авторства, истинности или доверенного "
+            "происхождения. Hard delete требует FRACTAL_ALLOW_HARD_DELETE=1."
+        ),
         input_schema={
             "type": "object",
             "properties": {
-                "uuid": {"type": "string"},
+                "uuid": {"type": "string", "format": "uuid"},
                 "hard": {"type": "boolean", "default": False},
             },
             "required": ["uuid"],
+        },
+    ),
+    Tool(
+        name="memory.clear_all",
+        description=(
+            "Физически удаляет только однозначные owner-linked Episodic-узлы в "
+            "настроенных memory-группах. Это не полная очистка графа или производной "
+            "памяти; операция требует FRACTAL_ALLOW_CLEAR_ALL=1 и точного confirmation."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "confirmation": {
+                    "type": "string",
+                    "const": CLEAR_ALL_CONFIRMATION,
+                    "description": "Must equal CLEAR_ALL_MEMORY exactly.",
+                },
+            },
+            "required": ["confirmation"],
         },
     ),
 ]
@@ -113,6 +149,13 @@ TOOLS: list[Tool] = [
 _framing_mode: str | None = None
 _should_exit = False
 _graphiti = None
+
+
+def _validate_erasure_namespace() -> None:
+    try:
+        permitted_memory_group_ids()
+    except MemoryNamespaceConfigurationError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _write(msg: dict[str, Any]) -> None:
@@ -262,29 +305,47 @@ async def _tool_call(name: str, args: dict[str, Any]) -> Any:
         )
 
     if name == "memory.delete":
-        uuid = str(args.get("uuid") or "").strip()
-        if not uuid:
-            raise ValueError("uuid is required")
-        hard = bool(args.get("hard", False))
-        if hard and os.getenv("FRACTAL_ALLOW_HARD_DELETE") != "1":
-            raise PermissionError("hard delete is disabled; set FRACTAL_ALLOW_HARD_DELETE=1 explicitly")
-        graphiti = await _get_graphiti()
+        uuid = normalize_memory_uuid(args.get("uuid"))
+        hard_arg = args.get("hard", False)
+        if not isinstance(hard_arg, bool):
+            raise ValueError("hard must be a boolean")
+        hard = hard_arg
         if hard:
-            result = await graphiti.driver.execute_query(
-                "MATCH (n {uuid:$uuid}) DETACH DELETE n RETURN 1 AS done",
+            require_hard_delete_enabled()
+        _validate_erasure_namespace()
+        graphiti = await _get_graphiti()
+        try:
+            deleted = await delete_owned_episode(
+                graphiti,
                 uuid=uuid,
+                owner=owner,
+                hard=hard,
             )
-            return {"deleted": bool(result.records), "mode": "hard"}
-        result = await graphiti.driver.execute_query(
-            """
-            MATCH (n {uuid:$uuid})
-            SET n.deleted=true, n.deleted_at=$ts
-            RETURN 1 AS done
-            """,
-            uuid=uuid,
-            ts=datetime.now(timezone.utc).isoformat(),
-        )
-        return {"deleted": bool(result.records), "mode": "soft"}
+        except AmbiguousMemoryUUID as exc:
+            raise ValueError(str(exc)) from exc
+        except MemoryNamespaceConfigurationError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "status": "ok" if deleted else "not_found",
+            "deleted": deleted,
+            "mode": "hard" if hard else "soft",
+        }
+
+    if name == "memory.clear_all":
+        require_clear_all_enabled(args.get("confirmation"))
+        _validate_erasure_namespace()
+        graphiti = await _get_graphiti()
+        try:
+            deleted = await clear_owned_episodes(graphiti, owner=owner)
+        except AmbiguousMemoryUUID as exc:
+            raise ValueError(str(exc)) from exc
+        except MemoryNamespaceConfigurationError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "status": "ok",
+            "deleted_nodes": deleted,
+            "scope": "configured-owner-linked-episodes",
+        }
 
     raise ValueError(f"Unknown tool: {name}")
 

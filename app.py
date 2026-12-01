@@ -12,10 +12,21 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from api.jobs import cleanup_old_jobs, create_upload_job, get_upload_job, update_upload_job
+from core.config import MemoryNamespaceConfigurationError
 from core.conversation_buffer import clear_user_buffer
+from core.memory_erasure import (
+    AmbiguousMemoryUUID,
+    CLEAR_ALL_CONFIRMATION,
+    clear_owned_episodes,
+    delete_owned_episode,
+    normalize_memory_uuid,
+    permitted_memory_group_ids,
+    require_clear_all_enabled,
+    require_hard_delete_enabled,
+)
 from core.graphiti_client import get_graphiti_client
 from core.instance import get_instance_user_id, require_instance_user_id
 from core.memory_ops import clear_recent_memories
@@ -70,6 +81,13 @@ def _owner(requested_user_id: str | None = None) -> str:
         return require_instance_user_id(requested_user_id)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def _validate_erasure_namespace() -> None:
+    try:
+        permitted_memory_group_ids()
+    except MemoryNamespaceConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 async def get_graphiti_dep() -> "Graphiti":
@@ -164,8 +182,13 @@ class RememberRequest(BaseModel):
 
 
 class DeleteRequest(BaseModel):
-    uuid: str = Field(..., min_length=1)
-    hard: bool = False
+    uuid: str = Field(..., min_length=36, max_length=36)
+    hard: StrictBool = False
+
+    @field_validator("uuid")
+    @classmethod
+    def validate_canonical_uuid(cls, value: str) -> str:
+        return normalize_memory_uuid(value)
 
 
 @app.get("/")
@@ -336,36 +359,43 @@ async def upload_status(job_id: str):
     return status
 
 
-@app.post("/delete", tags=["Memory"], dependencies=[Depends(require_api_token)])
+@app.post(
+    "/delete",
+    tags=["Memory"],
+    dependencies=[Depends(require_api_token)],
+    summary="Delete one bounded memory episode",
+    description=(
+        "Deletes only one unambiguous Episodic node linked to the configured owner, "
+        "classified as owner or agent-derived, and stored in a validated configured "
+        "memory group. AUTHORED is an ownership link, not proof of human authorship, "
+        "truth, or trusted provenance. Hard deletion requires FRACTAL_ALLOW_HARD_DELETE=1."
+    ),
+)
 async def delete_node(req: DeleteRequest):
-    if req.hard and os.getenv("FRACTAL_ALLOW_HARD_DELETE") != "1":
-        raise HTTPException(status_code=403, detail="hard delete is disabled")
-
-    graphiti = await get_graphiti_dep()
     if req.hard:
-        result = await graphiti.driver.execute_query(
-            "MATCH (n {uuid:$uuid}) DETACH DELETE n RETURN 1 AS done",
-            uuid=req.uuid,
-        )
-        return {
-            "status": "ok" if result.records else "not_found",
-            "deleted": bool(result.records),
-            "mode": "hard",
-        }
+        try:
+            require_hard_delete_enabled()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    result = await graphiti.driver.execute_query(
-        """
-        MATCH (n {uuid:$uuid})
-        SET n.deleted=true, n.deleted_at=$ts
-        RETURN 1 AS done
-        """,
-        uuid=req.uuid,
-        ts=datetime.now(timezone.utc).isoformat(),
-    )
+    _validate_erasure_namespace()
+    owner = _owner()
+    graphiti = await get_graphiti_dep()
+    try:
+        deleted = await delete_owned_episode(
+            graphiti,
+            uuid=req.uuid,
+            owner=owner,
+            hard=req.hard,
+        )
+    except AmbiguousMemoryUUID as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MemoryNamespaceConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {
-        "status": "ok" if result.records else "not_found",
-        "deleted": bool(result.records),
-        "mode": "soft",
+        "status": "ok" if deleted else "not_found",
+        "deleted": deleted,
+        "mode": "hard" if req.hard else "soft",
     }
 
 
@@ -382,18 +412,38 @@ async def clear_buffer(req: BufferClearRequest):
     }
 
 
-@app.post("/clear_memory", tags=["Memory"], dependencies=[Depends(require_api_token)])
+@app.post(
+    "/clear_memory",
+    tags=["Memory"],
+    dependencies=[Depends(require_api_token)],
+    summary="Clear bounded owner-linked episodes",
+    description=(
+        "Physically deletes only unambiguous owner-linked Episodic nodes in configured "
+        "memory groups. This is not a whole-graph or derived-memory erasure. Requires "
+        "FRACTAL_ALLOW_CLEAR_ALL=1 and X-Fractal-Confirm: CLEAR_ALL_MEMORY."
+    ),
+)
 async def clear_memory(x_fractal_confirm: str | None = Header(default=None)):
-    if os.getenv("FRACTAL_ALLOW_CLEAR_ALL") != "1":
-        raise HTTPException(status_code=403, detail="clear-all is disabled")
-    if not hmac.compare_digest(x_fractal_confirm or "", "CLEAR_ALL_MEMORY"):
-        raise HTTPException(status_code=400, detail="missing destructive confirmation header")
+    try:
+        require_clear_all_enabled(x_fractal_confirm)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    _validate_erasure_namespace()
     graphiti = await get_graphiti_dep()
-    count_result = await graphiti.driver.execute_query("MATCH (n) RETURN count(n) AS total")
-    deleted = int(count_result.records[0]["total"]) if count_result.records else 0
-    await graphiti.driver.execute_query("MATCH (n) DETACH DELETE n")
-    return {"status": "ok", "deleted_nodes": deleted}
+    try:
+        deleted = await clear_owned_episodes(graphiti, owner=_owner())
+    except AmbiguousMemoryUUID as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MemoryNamespaceConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {
+        "status": "ok",
+        "deleted_nodes": deleted,
+        "scope": "configured-owner-linked-episodes",
+    }
 
 
 @app.get(

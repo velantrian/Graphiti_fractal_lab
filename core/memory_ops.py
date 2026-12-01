@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from graphiti_core.search.search_config_recipes import COMBINED_HYBRID_SEARCH_RRF
 from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
 
+from core.config import validate_group_id
 from core.datetime_utils import dt_to_iso, normalize_dt
 from core.graphrag_policy import apply_mode_weights, plan_retrieval
 from core.recall_telemetry import record_recall
@@ -74,7 +75,7 @@ class MemoryOps:
         group_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Delegate to the canonical Graphiti-native ingestion path."""
-        target_group = group_id or resolve_group_id(memory_type)
+        target_group = resolve_group_id(memory_type) if group_id is None else validate_group_id(group_id)
         return await ingest_text_document(
             self.graphiti,
             text,

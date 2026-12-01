@@ -4,7 +4,12 @@ import logging
 from datetime import datetime, timezone
 from time import perf_counter
 
-from core.config import get_config
+from core.config import (
+    IMPORT_GROUP_ID,
+    configured_memory_group_ids,
+    get_config,
+    validate_group_id,
+)
 from core.embeddings import get_embedding
 from core.graphiti_client import get_write_semaphore
 from core.ingest_atomicity import (
@@ -116,7 +121,8 @@ async def update_last_seen(graphiti, uuid: str, group_id: str) -> None:
     await graphiti.driver.execute_query(
         """
         MATCH (e:Episodic {uuid:$uuid})
-        SET e.last_seen_at=$timestamp, e.group_id=$group_id
+        WHERE e.group_id=$group_id
+        SET e.last_seen_at=$timestamp
         """,
         uuid=uuid,
         timestamp=datetime.now(timezone.utc).isoformat(),
@@ -174,18 +180,54 @@ async def set_group_id(
     group_id: str,
     *,
     episode_uuid: str | None = None,
+    owner: str,
 ) -> None:
+    target_group = validate_group_id(group_id, allow_reserved=False)
+    configured_groups = set(configured_memory_group_ids(get_config().memory).values())
+    if target_group not in configured_groups:
+        raise ValueError("target group must be a configured memory namespace")
+    if not isinstance(owner, str) or not owner or owner != owner.strip():
+        raise ValueError("owner is required to change an episode group")
     uuid = await _resolve_episode_uuid(
         graphiti,
         episode_uuid=episode_uuid,
         content=content,
         group_id=None,
     )
-    await graphiti.driver.execute_query(
-        "MATCH (e:Episodic {uuid:$uuid}) SET e.group_id=$group_id",
+    result = await graphiti.driver.execute_query(
+        """
+        MATCH (n {uuid:$uuid})
+        WITH n LIMIT 2
+        WITH collect(n) AS matches
+        WITH matches, CASE WHEN size(matches)=1 THEN matches[0] ELSE null END AS e
+        WITH size(matches) AS match_count, e,
+             size(matches)=1
+               AND e IS NOT NULL
+               AND e:Episodic
+               AND e.origin_class IN ['owner', 'agent_derived']
+               AND EXISTS {
+                   MATCH (:User {user_id:$owner})-[:AUTHORED]->(e)
+               }
+               AND NOT EXISTS {
+                   MATCH (author)-[:AUTHORED]->(e)
+                   WHERE NOT (author:User) OR coalesce(author.user_id, '') <> $owner
+               } AS allowed
+        FOREACH (_ IN CASE WHEN allowed THEN [1] ELSE [] END |
+            SET e.group_id=$group_id
+        )
+        RETURN match_count, CASE WHEN allowed THEN 1 ELSE 0 END AS changed
+        """,
         uuid=uuid,
-        group_id=group_id,
+        group_id=target_group,
+        owner=owner,
     )
+    if len(result.records) != 1:
+        raise RuntimeError("group reassignment returned an invalid result")
+    record = result.records[0]
+    if record.get("match_count") > 1:
+        raise ValueError("UUID is ambiguous; group reassignment was not performed")
+    if record.get("changed") != 1:
+        raise PermissionError("episode group reassignment requires one owner-linked episode")
 
 
 async def link_user(
@@ -253,12 +295,7 @@ def resolve_group_id(memory_type: str) -> str:
     if memory_type not in MEMORY_TYPES:
         raise ValueError(f"invalid memory_type: {memory_type!r}")
     config = get_config()
-    return {
-        "personal": config.memory.personal_group_id,
-        "project": config.memory.project_group_id,
-        "knowledge": config.memory.knowledge_group_id,
-        "experience": config.memory.experience_group_id,
-    }[memory_type]
+    return configured_memory_group_ids(config.memory)[memory_type]
 
 
 def _get_group_id(memory_type: str) -> str:
@@ -315,12 +352,23 @@ async def ingest_text_document(
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("text is empty")
-    if not group_id:
-        group_id = get_config().memory.knowledge_group_id
+    if group_id is None:
+        group_id = resolve_group_id("knowledge")
+    else:
+        group_id = validate_group_id(group_id)
 
-    resolved_origin_class = origin_class or ("owner" if user_id else "untrusted")
+    resolved_origin_class = (
+        origin_class if origin_class is not None else ("owner" if user_id else "untrusted")
+    )
     if resolved_origin_class not in VALID_ORIGIN_CLASSES:
         raise ValueError(f"invalid origin_class: {resolved_origin_class!r}")
+    if group_id.casefold() == IMPORT_GROUP_ID.casefold() and resolved_origin_class in {
+        "owner",
+        "agent_derived",
+    }:
+        raise ValueError(
+            f"reserved namespace '{IMPORT_GROUP_ID}' accepts only non-owner imported origins"
+        )
 
     chunks = split_into_semantic_chunks(cleaned, max_chunk_size=1500, min_chunk_size=200)
     if not chunks:
