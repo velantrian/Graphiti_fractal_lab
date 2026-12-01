@@ -17,7 +17,7 @@ TEST_TOKEN = "erasure-safety-test-token"
 
 
 @pytest_asyncio.fixture
-async def erasure_api_client(graphiti_client, monkeypatch):
+async def erasure_api_client(isolated_graph, monkeypatch):
     monkeypatch.setenv("FRACTAL_API_TOKEN", TEST_TOKEN)
     monkeypatch.setenv("FRACTAL_USER_ID", f"erasure-owner-{uuid4().hex}")
     monkeypatch.delenv("FRACTAL_ALLOW_HARD_DELETE", raising=False)
@@ -26,7 +26,7 @@ async def erasure_api_client(graphiti_client, monkeypatch):
     from app import app, get_graphiti_dep
 
     async def override_graphiti():
-        return graphiti_client
+        return isolated_graph
 
     app.dependency_overrides[get_graphiti_dep] = override_graphiti
     transport = ASGITransport(app=app)
@@ -40,10 +40,10 @@ async def erasure_api_client(graphiti_client, monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def synthetic_graph(graphiti_client):
+async def synthetic_graph(isolated_graph):
     created_uuids: list[str] = []
     created_owners: set[str] = set()
-    driver = graphiti_client.driver
+    driver = isolated_graph.driver
 
     async def create_episode(*, owner: str, group_id: str, object_uuid: str | None = None) -> str:
         value = object_uuid or str(uuid4())
@@ -234,7 +234,7 @@ async def test_http_hard_delete_requires_flag_and_only_removes_owned_episode(
 
 @pytest.mark.asyncio
 async def test_mcp_delete_uses_same_owner_and_group_scope(
-    graphiti_client, synthetic_graph, monkeypatch
+    isolated_graph, synthetic_graph, monkeypatch
 ):
     owner = f"erasure-owner-{uuid4().hex}"
     monkeypatch.setenv("FRACTAL_USER_ID", owner)
@@ -248,7 +248,7 @@ async def test_mcp_delete_uses_same_owner_and_group_scope(
     import mcp_server.server as mcp_server
 
     async def override_graphiti():
-        return graphiti_client
+        return isolated_graph
 
     monkeypatch.setattr(mcp_server, "_get_graphiti", override_graphiti)
     owned = await mcp_server._tool_call("memory.delete", {"uuid": owned_uuid})
