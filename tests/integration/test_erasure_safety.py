@@ -23,11 +23,17 @@ async def erasure_api_client(isolated_graph, monkeypatch):
     monkeypatch.delenv("FRACTAL_ALLOW_HARD_DELETE", raising=False)
     monkeypatch.delenv("FRACTAL_ALLOW_CLEAR_ALL", raising=False)
 
-    from app import app, get_graphiti_dep
+    import app as app_module
+
+    app = app_module.app
+    get_graphiti_dep = app_module.get_graphiti_dep
 
     async def override_graphiti():
         return isolated_graph
 
+    # The delete/clear handlers call this global directly, so dependency_overrides alone
+    # does not intercept those calls. Keep both seams patched for direct and Depends use.
+    monkeypatch.setattr(app_module, "get_graphiti_dep", override_graphiti)
     app.dependency_overrides[get_graphiti_dep] = override_graphiti
     transport = ASGITransport(app=app)
     async with AsyncClient(
